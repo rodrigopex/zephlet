@@ -31,3 +31,8 @@ zephyr_nanopb_sources(app ${LOCAL_PROTO_FILES_LIST})
 set(CMAKE_CURRENT_SOURCE_DIR ${_saved_csd})
 
 target_sources(app PRIVATE src/main.c)
+
+if(ZLET_TEST_BLOCK2_SEND_FAILURE)
+    target_sources(app PRIVATE src/block2_send_failure.c)
+    zephyr_ld_options(-Wl,--wrap=coap_resource_send)
+endif()

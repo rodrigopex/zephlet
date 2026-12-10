@@ -19,11 +19,13 @@ case keeps that cost to a single boot — important on the slower 32-bit
 from __future__ import annotations
 
 import os
+import select
 import shutil
 import subprocess
 import time
 
 import pytest
+from aiocoap import BAD_OPTION, CON, CONTENT, POST, Message
 from twister_harness import DeviceAdapter
 
 HOST = os.environ.get("ZEPHLET_COAP_HOST", "127.0.0.1")
@@ -87,3 +89,41 @@ def test_dtls_psk_acceptance(dut: DeviceAdapter):
     # 3. A client presenting the wrong PSK cannot complete the handshake.
     bad_stdout, _ = _run(cc, "get", "zlet/tick/instances", key="WRONGKEY99", timeout=8.0)
     assert b"tick_fast" not in bad_stdout, "wrong PSK must not yield a valid response"
+
+
+def _openssl_post(openssl, *, block1=None, block2=None):
+    """One raw CoAP request over a DTLS association; no client block automation."""
+    req = Message(code=POST)
+    req.mtype, req.mid, req.token = CON, 101, b"dtls"
+    req.opt.uri_path = ("zlet", "tick", "tick_fast", "start")
+    req.opt.block1 = block1
+    req.opt.block2 = block2
+    args = [
+        openssl, "s_client", "-quiet", "-nocommands", "-dtls1_2",
+        "-connect", f"{HOST}:{PORT}", "-psk_identity", PSK_ID,
+        "-psk", PSK_KEY.encode().hex(), "-cipher", "PSK",
+    ]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as client:
+        try:
+            client.stdin.write(req.encode())
+            client.stdin.flush()
+            assert select.select([client.stdout], [], [], 8)[0], "no CoAPS reply"
+            raw = os.read(client.stdout.fileno(), 256)
+            assert raw, (client.stderr.read() if client.poll() is not None else b"")
+            resp = Message.decode(raw)
+            assert (resp.mid, resp.token) == (req.mid, req.token)
+            return resp
+        finally:
+            if client.poll() is None:
+                client.terminate()
+
+
+def test_dtls_block2_enabled_still_uses_single_datagram_rpcs(dut: DeviceAdapter):
+    openssl = shutil.which("openssl")
+    if not openssl:
+        pytest.skip("OpenSSL DTLS client not available")
+    time.sleep(0.2)
+    assert _openssl_post(openssl, block2=(0, False, 0)).code == BAD_OPTION
+    assert _openssl_post(openssl, block1=(0, False, 0)).code == BAD_OPTION
+    assert _openssl_post(openssl).code == CONTENT

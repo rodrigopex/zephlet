@@ -1,0 +1,13 @@
+common:
+  tags: zephlet coap
+  harness: ztest
+  platform_allow:
+    - mps2/an385
+  integration_platforms:
+    - mps2/an385
+  timeout: 30
+tests:
+  zephlet.coap_arm_stack.small_datagram:
+    extra_configs:
+      - CONFIG_COAP_SERVER_MESSAGE_SIZE=256
+  zephlet.coap_arm_stack.default_datagram: {}

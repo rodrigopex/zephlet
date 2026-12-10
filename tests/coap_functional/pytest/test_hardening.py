@@ -19,8 +19,11 @@ method (`req_max_size == 0`). Response-code expectations:
 
 from __future__ import annotations
 
+import errno
+
 import pytest
 from aiocoap import (
+    BAD_OPTION,
     DELETE,
     POST,
     PUT,
@@ -30,7 +33,56 @@ from aiocoap import (
     REQUEST_ENTITY_TOO_LARGE,
     Message,
 )
+from aiocoap.numbers.optionnumbers import OptionNumber
+from aiocoap.optiontypes import OpaqueOption
 from twister_harness import DeviceAdapter
+
+from test_block2_state import check, connect, encoded, request, wire
+
+
+@pytest.mark.asyncio
+async def test_full_datagram_reply_without_block2(dut, aiocoap_client, coap_endpoint):
+    with connect(coap_endpoint) as sock:
+        reply = check(wire(sock, request(1, payload=b"\x08\x64")))
+        assert reply.opt.block2 is None
+        assert reply.payload == encoded(100, 1)
+
+
+@pytest.mark.asyncio
+async def test_oversized_reply_without_block2_returns_empty_4_13(
+    dut, aiocoap_client, coap_endpoint
+):
+    with connect(coap_endpoint) as sock:
+        # 252 data bytes produce 257 encoded bytes, beyond this scenario's
+        # 256-byte datagram capacity even before headers are added.
+        reply = check(
+            wire(sock, request(1, payload=b"\x08\xfc\x01")),
+            REQUEST_ENTITY_TOO_LARGE,
+            -errno.EMSGSIZE,
+        )
+        assert not reply.payload
+        assert reply.opt.content_format is None and reply.opt.block2 is None
+        assert check(wire(sock, request(2, payload=b"\x08\x64"))).payload == encoded(100, 2)
+
+
+@pytest.mark.asyncio
+async def test_disabled_critical_blocks_are_not_dispatched(dut, aiocoap_client, coap_endpoint):
+    path = ("zlet", "tick", "tick_fast", "start")
+    with connect(coap_endpoint) as sock:
+        for i, option in enumerate(("block1", "block2"), 1):
+            msg = request(i, path=path)
+            setattr(msg.opt, option, (0, False, 0))
+            check(wire(sock, msg), BAD_OPTION, -errno.EINVAL)
+
+
+@pytest.mark.asyncio
+async def test_unknown_critical_option_rejected_with_blocks_off(dut, aiocoap_client, coap_endpoint):
+    path = ("zlet", "tick", "tick_fast", "get_config")
+    with connect(coap_endpoint) as sock:
+        msg = request(1, path=path)
+        msg.opt.add_option(OpaqueOption(OptionNumber(97), b""))
+        check(wire(sock, msg), BAD_OPTION, -errno.EINVAL)
+        check(wire(sock, request(2, path=path)))
 
 
 def _msg(code, host: str, port: int, path: str, payload: bytes = b"") -> Message:

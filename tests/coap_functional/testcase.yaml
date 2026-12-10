@@ -24,6 +24,8 @@ tests:
     # a port per scenario: twister runs them in parallel
     extra_configs:
       - CONFIG_ZEPHLETS_COAP_PORT=5703
+      - CONFIG_COAP_SERVER_MESSAGE_SIZE=256
+      - CONFIG_ZEPHLET_BLOB=y
     harness_config:
       pytest_root:
         - "pytest/test_hardening.py"
@@ -101,6 +103,11 @@ tests:
       # match, and is simply skipped over, not misparsed.
       - CONFIG_UART_NATIVE_PTY_0_ON_STDINOUT=y
       - CONFIG_ZEPHLETS_COAP_MAX_OBSERVERS=1
+      - CONFIG_ZEPHLET_BLOB=y
+      - CONFIG_ZEPHLETS_COAP_BLOCK1=y
+      - CONFIG_ZEPHLETS_COAP_BLOCK1_SIZE=16
+      # Reconnect must clear an upload, not just wait for expiry.
+      - CONFIG_ZEPHLETS_COAP_BLOCK2_LIFETIME_MS=30000
     harness_config:
       pytest_root:
         - "pytest/test_connmgr.py"
@@ -133,8 +140,66 @@ tests:
     timeout: 180
     extra_configs:
       - CONFIG_ZEPHLETS_COAP_DTLS=y
+      - CONFIG_ZEPHLETS_COAP_BLOCK2=y
       - 'CONFIG_ZEPHLETS_COAP_DTLS_PSK_IDENTITY="Client_identity"'
       - 'CONFIG_ZEPHLETS_COAP_DTLS_PSK_KEY="0123456789"'
     harness_config:
       pytest_root:
         - "pytest/test_dtls.py"
+  zephlet.coap_functional.block2_state:
+    extra_args:
+      - ZLET_TEST_BLOCK2_SEND_FAILURE=ON
+    extra_configs:
+      - CONFIG_ZEPHLETS_COAP_PORT=5710
+      - 'CONFIG_ZEPHLETS_COAP_ADDR="::"'
+      - CONFIG_ZEPHLETS_COAP_BLOCK2=y
+      - CONFIG_ZEPHLETS_COAP_BLOCK2_LIFETIME_MS=1000
+      - CONFIG_ZEPHLETS_COAP_BLOCK2_ABSOLUTE_MS=3200
+      - CONFIG_ZEPHLET_BLOB=y
+    harness_config:
+      pytest_root:
+        - "pytest/test_block2_state.py"
+  zephlet.coap_functional.block2_parallel:
+    extra_configs:
+      - CONFIG_ZEPHLETS_COAP_PORT=5713
+      - 'CONFIG_ZEPHLETS_COAP_ADDR="0.0.0.0"'
+      # Exercise the server's IPv4 peer normalization, not IPv4-mapped IPv6.
+      - CONFIG_NET_IPV4=y
+      - CONFIG_NET_IPV6=n
+      - CONFIG_ZEPHLETS_COAP_BLOCK1=y
+      - CONFIG_ZEPHLETS_COAP_BLOCK1_SIZE=16
+      - CONFIG_ZEPHLETS_COAP_BLOCK2=y
+      - CONFIG_ZEPHLETS_COAP_BLOCK2_ENTRIES=2
+      - CONFIG_ZEPHLET_BLOB=y
+    harness_config:
+      pytest_root:
+        - "pytest/test_block2_parallel.py"
+  zephlet.coap_functional.block1_block2:
+    extra_args:
+      - ZLET_TEST_BLOCK2_SEND_FAILURE=ON
+    extra_configs:
+      - CONFIG_COAP_SERVER_MESSAGE_SIZE=256
+      - CONFIG_ZEPHLETS_COAP_PORT=5711
+      - CONFIG_ZEPHLETS_COAP_BLOCK1=y
+      - CONFIG_ZEPHLETS_COAP_BLOCK1_SIZE=16
+      - CONFIG_ZEPHLETS_COAP_BLOCK1_MAX_SIZE=128
+      - CONFIG_ZEPHLETS_COAP_BLOCK2=y
+      - CONFIG_ZEPHLETS_COAP_BLOCK2_SIZE=16
+      - CONFIG_ZEPHLETS_COAP_BLOCK2_ENTRIES=1
+      - CONFIG_ZEPHLETS_COAP_BLOCK2_LIFETIME_MS=1000
+      - CONFIG_ZEPHLETS_COAP_BLOCK2_ABSOLUTE_MS=3200
+      - CONFIG_ZEPHLET_BLOB=y
+    harness_config:
+      pytest_root:
+        - "pytest/test_block1_block2.py"
+  zephlet.coap_functional.block1_only:
+    extra_configs:
+      - CONFIG_COAP_SERVER_MESSAGE_SIZE=256
+      - CONFIG_ZEPHLETS_COAP_PORT=5712
+      - CONFIG_ZEPHLETS_COAP_BLOCK1=y
+      - CONFIG_ZEPHLETS_COAP_BLOCK1_SIZE=16
+      - CONFIG_ZEPHLETS_COAP_BLOCK2_ENTRIES=1
+      - CONFIG_ZEPHLET_BLOB=y
+    harness_config:
+      pytest_root:
+        - "pytest/test_block1_only.py"

@@ -295,3 +295,81 @@ Four decisions are specific to it:
   `__zlet_lua__<type>__<instance>`, and a post-build step reads those symbols
   back. The resulting list is exact, and Kconfig-disabled instances are left
   out.
+
+## Addendum: bounded UDP Block2 RPC delivery
+
+Block2 POSTs address one active response per normalized UDP peer, resolved RPC,
+and exact cache-key options (including the ordered Request-Tag list). Payload,
+token and MID are not part of that key. A bodyless nonzero Block2 POST only
+reads; it never runs a handler. Read offsets use the request's block size
+before applying the server cap. A slot releases when every byte has been
+submitted successfully, not just the highest-offset slice. New coverage
+refreshes the 10 s idle limit; the 247 s absolute limit does not move.
+
+Admission is bounded: one active operation by default, with eight peer rows
+and 64 general plus eight start-reserved MID guards per row. A guarded request
+can replay only with retained exact datagram evidence, and never reads a
+replacement result. Terminal and drain-causing replies have bounded replay
+storage: one receipt per configured active slot plus one to keep a completed
+reply replayable while all slots are occupied. Starting a transfer can reclaim
+older completed receipts without releasing their guards. More active slots
+are configurable at additional RAM cost; competing requests are not queued.
+Other old MIDs may be dropped. Guards last 247 s from admission,
+including for tracked explicit block-wise rejections. A busy request gets `5.03` with
+Max-Age 0; if no guard can be reserved the request is silently dropped.
+After a failed positive submission, the frontend keeps that exchange
+pending for exact retry and does not let fresh reads displace it.
+Ordinary requests whose generated reply maximum fits one block bypass slot
+admission but not existing guards. With Block2 enabled, a POST without block
+options that might need splitting reserves capacity before dispatch. An
+ordinary refusal before dispatch keeps no guard, so retrying the same MID
+may dispatch once capacity is free. If the reply fits, the frontend releases
+the slot and that request's guard, so a retry has ordinary POST semantics
+and may dispatch again. Explicit block-wise requests and replies that need
+splitting keep their guards after drain, including a terminal `4.13` for
+an encoded response too large to retain.
+Restart ends the volatile guarantee. Serialize operations with the same key;
+use distinct tags for overlap and compare response ETags. Use one logical local endpoint per
+listener; the callback does not identify the original local destination.
+
+CoAPS RPCs remain single datagrams: the callback cannot identify the DTLS
+association, so it rejects explicit block options rather than sharing cached
+state across associations. Neither block-wise RPC feature changes discovery
+or Observe scope.
+
+### Block1 uploads and combined RPCs
+
+Block1 adds ordered, atomic upload to the same UDP RPC operation and MID
+guards, not a new upload API or a second replay cache. Resolve the RPC and
+check `min(configured upload capacity, generated request maximum)` before
+accepting bytes. A valid next fragment appends at the wire byte offset;
+gaps or conflicting overlaps do not alter the prefix. Only new contiguous
+bytes refresh upload idle. An intermediate `2.31` acknowledges the received
+NUM and may advertise a smaller SZX. A complete request is decoded once,
+then dispatched at most once for the operation.
+
+Only initial requests can acquire an operation slot. Nonzero fragments
+and reads are classified first, reserve a guard, and either use the matching
+operation or fail without allocating a slot. With both switches enabled,
+the operation keeps its slot and original absolute deadline across upload,
+dispatch, and sequential download. The bulk buffer is reused for the
+response after decoding the request. Without Block2, a sendable ordinary
+reply is retained with its final Block1 acknowledgement instead.
+
+Exact replay evidence includes the initial upload acknowledgement, latest
+accepted non-final fragment while uploading, terminal exchange, and the
+drain-causing slice. The most recent fresh-MID terminal/response replay can
+also have exact evidence. A matching fresh-MID nonzero final may replay
+the current terminal result; it cannot publish again or start an upload.
+After split-body retirement, exact requests that depended on those bytes
+receive `4.08`; only the drain slice and self-contained terminal replies
+keep their bytes. A matching fresh-MID repeat of the last nonzero,
+non-final upload fragment can receive `2.31` without advancing or refreshing idle; that
+repeat need not retain its own exact reply. Reclaimed receipts leave their
+original MID guards intact. Neither a reboot nor a new same-key generation
+with unseen MIDs can identify a relinquished transfer.
+
+Block1-only and Block2-only remain independently configurable. The shared
+settings retain their existing `ZEPHLETS_COAP_BLOCK2_*` names so existing
+deployments don't silently change guard or concurrency limits. The core,
+zbus dispatch, protobuf schemas, and handler signatures do not change.

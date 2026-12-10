@@ -16,8 +16,16 @@ message Blob {
 
   /* read response: size bytes 0, 1, 2, ... and the run count. */
   message Chunk {
-    bytes data = 1 [(nanopb).max_size = 200];
+    bytes data = 1 [(nanopb).max_size = 508];
     uint32 runs = 2;
+  }
+
+  message Upload {
+    bytes data = 1 [(nanopb).max_size = 508];
+  }
+
+  message Count {
+    uint32 calls = 1;
   }
 }
 
@@ -28,4 +36,8 @@ service BlobApi {
   rpc config(Blob.Config) returns (Blob.Config);
   rpc get_config(Empty) returns (Blob.Config);
   rpc read(Empty) returns (Blob.Chunk);
+  rpc read_for(Blob.Config) returns (Blob.Chunk);
+  rpc echo(Blob.Upload) returns (Blob.Chunk);
+  rpc record(Blob.Upload) returns (Empty);
+  rpc count(Empty) returns (Blob.Count);
 }

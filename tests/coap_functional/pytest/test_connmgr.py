@@ -16,11 +16,16 @@ the pool on the very next cycle.
 
 from __future__ import annotations
 
+import errno
+import time
+
 import pytest
-from aiocoap import GET, CONTENT, Context, Message
+from aiocoap import CHANGED, CONTENT, GET, REQUEST_ENTITY_INCOMPLETE, Context, Message
 from twister_harness import DeviceAdapter, Shell
 
 from conftest import _events_uri, _probe_once, _wait_until_reachable
+from test_block1_block2 import RECORD, calls, continued, upload
+from test_block2_state import check, connect, wire
 
 READY_TIMEOUT_S = 10.0
 UNREACHABLE_TIMEOUT_S = 5.0
@@ -73,5 +78,42 @@ async def test_disconnect_purges_observers(dut: DeviceAdapter, coap_endpoint):
 
 			shell.exec_command("net cm disconnect all")
 			await _wait_until_reachable(ctx, host, port, want_up=False, timeout_s=UNREACHABLE_TIMEOUT_S)
+	finally:
+		await ctx.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_discards_inflight_upload(dut: DeviceAdapter, coap_endpoint):
+	host, port = coap_endpoint
+	shell = Shell(dut)
+	assert shell.wait_for_prompt(), "shell prompt never appeared"
+	body = b"\x0a\x12" + bytes(range(18))
+	start = upload(1, 0, body[:16], path=RECORD)
+	final = upload(2, 1, body[16:], path=RECORD, more=False)
+
+	ctx = await Context.create_client_context()
+	try:
+		shell.exec_command("net cm connect all")
+		await _wait_until_reachable(ctx, host, port, want_up=True, timeout_s=READY_TIMEOUT_S)
+		# Retain the source port across reconnect so a peer change
+		# cannot hide a surviving upload or MID guard.
+		with connect(coap_endpoint) as sock:
+			started = time.monotonic()
+			continued(sock, start)
+			calls(sock, 3, 0)
+			shell.exec_command("net cm disconnect all")
+			await _wait_until_reachable(
+				ctx, host, port, want_up=False, timeout_s=UNREACHABLE_TIMEOUT_S
+			)
+			shell.exec_command("net cm connect all")
+			await _wait_until_reachable(
+				ctx, host, port, want_up=True, timeout_s=READY_TIMEOUT_S
+			)
+			assert time.monotonic() - started < 30, "upload could have expired"
+			check(wire(sock, final), REQUEST_ENTITY_INCOMPLETE, -errno.ENODATA)
+			calls(sock, 4, 0)
+			continued(sock, start)  # The old opening MID is reusable after reset.
+			check(wire(sock, upload(5, 1, body[16:], path=RECORD, more=False)), CHANGED)
+			calls(sock, 6, 1)
 	finally:
 		await ctx.shutdown()

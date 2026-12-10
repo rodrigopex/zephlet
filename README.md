@@ -517,30 +517,102 @@ Resources:
 - `GET /zlet/apis`, `/zlet/<type>/apis`, `/zlet/<type>/instances` and
   `/.well-known/core`: discovery.
 
-### Block-wise responses
+RPCs run synchronously on Zephyr's CoAP server thread. Its stack budget
+(`CONFIG_COAP_SERVER_STACK_SIZE`) must cover the generated request/response
+types, CoAP packet buffers, networking calls, and the application's handler
+and any providers it calls. A small block size limits the wire fragment, not
+the generated message types. The
+[ARM stack regression](tests/coap_arm_stack/testcase.yaml) checks the 4 KiB
+Zephyr stack for its specific 16-byte block-wise workload with both 256-byte
+and default 1,024-byte datagram buffers. Small replies use a smaller send
+buffer on the stack; larger replies still use the full buffer. Measure the
+largest RPCs on your target before relying on that stack setting.
 
-`CONFIG_ZEPHLETS_COAP_BLOCK2=y` sends a response longer than one block as
-RFC 7959 Block2 blocks; a link MTU below the datagram (6LoWPAN, a UART link)
-calls for it.
+### Block-wise UDP RPCs
+
+`CONFIG_ZEPHLETS_COAP_BLOCK1=y` enables RFC 7959 uploads on RPC POSTs, and
+`CONFIG_ZEPHLETS_COAP_BLOCK2=y` enables block-wise responses for UDP RPCs
+and discovery. The switches are independent. CoAPS RPCs remain
+single-datagram and reject explicit block options. RPCs reject unsupported
+critical options, including disabled block options, with `4.02` before
+dispatch even when both block-wise features are off.
 
 | Kconfig | Default | Effect |
 |---|---|---|
-| `ZEPHLETS_COAP_BLOCK2_SIZE` | `64` | Largest block: 16 to 1024, a power of two. A client's Block2 option asks for a smaller one. |
-| `ZEPHLETS_COAP_BLOCK2_ENTRIES` | `2` | rpc responses kept at once. |
+| `ZEPHLETS_COAP_BLOCK1_SIZE` | `64` | Preferred upload block. The first datagram must already fit the transport; the server can advertise a smaller size in its acknowledgement. |
+| `ZEPHLETS_COAP_BLOCK1_MAX_SIZE` | `512` | Encoded upload limit, further capped by the RPC's generated request size. |
+| `ZEPHLETS_COAP_BLOCK2_SIZE` | `64` | Largest response block. The client can ask for smaller blocks. |
 | `ZEPHLETS_COAP_BLOCK2_MAX_SIZE` | `512` | Largest rpc response kept; a longer one answers 4.13. |
-| `ZEPHLETS_COAP_BLOCK2_LIFETIME_MS` | `10000` | Time a kept response stays after block 0. |
+| `ZEPHLETS_COAP_BLOCK2_ENTRIES` | `1` | Shared active-operation limit, including Block1-only builds. An upload and its response use one slot. Set to `2` for two concurrent transfers, at additional RAM cost. |
+| `ZEPHLETS_COAP_BLOCK2_LIFETIME_MS` | `10000` | Shared idle timeout in ms; only new upload bytes or newly submitted response bytes refresh it. |
+| `ZEPHLETS_COAP_BLOCK2_ABSOLUTE_MS` | `247000` | Shared absolute timeout in ms, from first admission; it does not restart at the final upload fragment. |
 
-- An rpc (POST) runs once per transfer: its response is kept for the client,
-  keyed by the client's address, the URI path and query and the request
-  payload. A later block comes from that copy.
-- A later block with no kept response answers 4.08; the client starts again
-  at block 0. A block past the end answers 4.02.
-- Discovery (GET) builds its body again for each block; the ETag is the
-  body's CRC-32.
+With both block options enabled and the other settings at their defaults,
+the `native_sim/native/64` test build used 16,504 bytes of static transfer
+state at one slot, or 22,576 bytes at two. These figures cover the peer,
+body and receipt tables, not the stack or other CoAP state. Measure on
+your target; datagram size and transfer limits affect this cost.
+
+Use standard UDP block sizes (16, 32, 64, 128, 256, 512, 1024 bytes), leaving
+space for the CoAP header, token and options as well as transport overhead.
+Keep the same peer socket, RPC, cache-key options and ordered Request-Tag
+list throughout the operation. Tokens and message IDs may change between
+blocks. Serialize operations on the same key; use distinct Request-Tags
+for overlap. A trackable competing start that would exceed the shared limit
+gets `5.03` with Max-Age 0; the server does not queue other transfers. A
+nonconflicting ordinary POST whose generated reply maximum fits one block
+does not need a slot. With Block2 enabled, an ordinary POST whose reply
+might need splitting reserves capacity before dispatch. If refused before
+dispatch, it keeps no replay state: a retry with the same MID may be
+admitted once capacity is free. A fitting ordinary reply also releases
+its provisional reservation and a retry may invoke the RPC again.
+Explicit block-wise exchanges and ordinary requests whose encoded
+response needs splitting keep bounded replay state, even if the encoded
+response is too large to retain and the server returns `4.13`.
+
+- **Upload:** send consecutive Block1 fragments. Non-final fragments are
+  acknowledged with `2.31 Continue` and never invoke the RPC. The offset
+  uses the fragment's wire size: after sending 64 bytes, a downshift to
+  16-byte blocks means the next NUM is 4. Size1 on the first fragment can
+  reject an oversized upload early, but M=0 determines completion. The
+  frontend decodes and dispatches only the complete request.
+- **Final reply:** the final Block1 acknowledgement accompanies the terminal
+  reply, including empty or error results. With Block2 enabled, a split
+  reply starts at block zero in that same exchange. With Block2 disabled,
+  the reply is an ordinary datagram; a reply that exceeds the single
+  datagram budget after reserving maximum token and option overhead returns
+  `4.13`, not a partial response. This error may follow an RPC side effect.
+- **Download:** send nonzero Block2 POSTs without Block1 or a payload.
+  Combined transfers read the next byte range or repeat the last slice;
+  a smaller SZX preserves the byte offset. Block2-only responses continue to
+  support random-access reads while active. A gap or missing continuation
+  answers `4.08`; an out-of-range request against a known result answers
+  `4.02`. Every representation block carries ETag, Block2, Size2 and errno.
+- **Retries:** the frontend retains bounded exact replies and suppresses
+  guarded message IDs without exact evidence (including altered packets).
+  The receipt pool has one more entry than the active-operation limit.
+  Older completed receipts can be reclaimed without releasing their guards.
+  A matching nonzero final with a fresh MID can recover the terminal reply
+  while the same generation and needed bytes are retained. After a split
+  response drains, its whole body is gone; the drain-causing slice can still
+  be retried, but a final upload retry cannot retrieve retired block-zero
+  bytes. A fresh block zero after drain can run the RPC again. This is not
+  persistent resume or durable exactly-once execution.
+
+The shared pool and guard settings retain their `BLOCK2_*` names for existing
+configurations. For caps `U` (upload) and `R` (response) in bytes, budget
+`floor(U/16) + max(1, ceil(R/16)) + 3` total guards per peer for a combined
+walk and three extra exchanges (fresh final retry, read retry, busy start).
+At least `max(1, ceil(R/16))` must be general guards. Defaults of 64 general
+and eight start-reserved entries cover a single default-cap walk from an
+empty row, not sustained throughput. See
+[ADR-0001](docs/adr/0001-zephlet-frontends.md#addendum-bounded-udp-block2-rpc-delivery)
+for replay and storage limits.
+
+- Discovery (GET) rebuilds its body for each block and uses a CRC-32 ETag.
 - `/.well-known/core` takes Zephyr's `COAP_WELL_KNOWN_BLOCK_WISE`, at the same
   block size.
-- Every block carries ETag, Block2, Size2 and the errno option. Observe
-  notifications stay single datagrams.
+- Observe notifications stay single datagrams.
 
 ### The errno option
 

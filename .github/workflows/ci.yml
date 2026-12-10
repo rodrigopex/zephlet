@@ -136,6 +136,16 @@ jobs:
       - name: Run codegen unit tests
         run: pytest -v modules/lib/zephlet/tests/codegen/
 
+      - name: Run CoAP stack regression on mps2/an385
+        env:
+          QEMU_BIN_PATH: /usr/bin
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm
+          west twister \
+            -T modules/lib/zephlet/tests/coap_arm_stack -p mps2/an385 \
+            --inline-logs --jobs 1 -O /tmp/twister-out-coap-arm-stack
+
       - name: Run unit tests (FFF, unit_testing)
         # Isolated: the real zephlet_coord.c against FFF fakes of the work
         # queue, zbus runtime observers, and logging; the real zephlet.c
@@ -146,6 +156,7 @@ jobs:
           west twister \
             -T modules/lib/zephlet/tests/shared/coord_unit \
             -T modules/lib/zephlet/tests/shared/init_unit \
+            -T modules/lib/zephlet/tests/shared/coap_replay_unit \
             -p unit_testing -x M64_MODE=1 --inline-logs \
             -O /tmp/twister-out-unit
 
@@ -198,6 +209,7 @@ jobs:
             /tmp/twister-out-infra
             /tmp/twister-out-dtls
             /tmp/twister-out-unit
+            /tmp/twister-out-coap-arm-stack
           if-no-files-found: ignore
 
   buildhash:

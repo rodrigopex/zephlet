@@ -7,6 +7,31 @@
 #include <zephyr/net/coap.h>
 #include <zephyr/net/coap_service.h>
 
+/* Worst-case header, token, ETag, Content-Format, Block1, Block2, Size2, errno
+ * and payload marker. Used to cap block size against the wire budget. */
+#define ZEPHLET_COAP_BLOCK_HEADROOM 40
+
+struct zephlet_coap_reply {
+	uint32_t etag;
+	uint32_t block1;
+	uint32_t block2;
+	uint32_t size2;
+	uint32_t size1;
+	uint32_t ct;
+	int32_t rc;
+	uint16_t mid;
+	uint8_t code;
+	bool block;
+	bool ack_upload;
+	bool hint_upload_limit;
+	bool busy;
+};
+
+int zephlet_coap_send_wire(struct coap_resource *res, const struct coap_packet *req,
+			   struct sockaddr *addr, socklen_t addr_len,
+			   const struct zephlet_coap_reply *reply, const uint8_t *payload,
+			   size_t len);
+
 /**
  * @file
  * @brief Shared CoAP response helpers for the zephlet frontend.
