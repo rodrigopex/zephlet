@@ -41,9 +41,9 @@
  *     `{{ type_snake }}` dispatch trampoline via zbus, and proto-encodes
  *     the response.
  *
- * The handler's stack frame is sized by the compiler from the typed
- * per-method locals in each `if (strcmp(...))` branch — there is no
- * cross-method scratch and no opaque buffer.
+ * Routing and blockwise admission run before allocating any protobuf buffers.
+ * The typed messages live only through dispatch and encoding; only the encoded
+ * payload remains live when the reply is sent.
  */
 
 LOG_MODULE_DECLARE(zlet_coap);
@@ -96,92 +96,119 @@ static int {{ type_snake }}_resolve(struct coap_packet *req, const struct zephle
 	return 0;
 }
 
-static int {{ type_snake }}_coap_rpc_post(struct coap_resource *res, struct coap_packet *req,
-					  struct sockaddr *addr, socklen_t addr_len)
-{
-	const struct zephlet *z;
-	char method[CONFIG_ZEPHLETS_COAP_MAX_SEGMENT_LEN + 1];
-
-#if defined(CONFIG_ZEPHLETS_COAP_BLOCK2)
-	/* A later block of a kept response: the rpc does not run again */
-	int cont = zephlet_coap_block2_continue(res, req, addr, addr_len);
-
-	if (cont != 0) {
-		return (cont > 0) ? 0 : cont;
-	}
-#endif
-
-	int err = {{ type_snake }}_resolve(req, &z, method, sizeof(method));
-	if (err != 0) {
-		return zephlet_coap_send_error(res, req, addr, addr_len, err);
-	}
-
+/* Prevent inlining across the admission, protobuf, and send phases so
+ * their large local objects do not share a single long-lived frame. */
 {% for cmd in commands %}
-	if (strcmp(method, "{{ cmd.name }}") == 0) {
+static __noinline int {{ type_snake }}_coap_invoke_{{ cmd.method_id }}(const struct zephlet *z{% if not cmd.req_is_empty %},
+				       const uint8_t *body, uint16_t body_len{% endif %}{% if not cmd.resp_is_empty %},
+				       uint8_t *payload, size_t *payload_len{% endif %})
+{
 {% if not cmd.req_is_empty %}
-		uint16_t body_len;
-		const uint8_t *body = coap_packet_get_payload(req, &body_len);
-		/* A body larger than the method's own nanopb message envelope is
-		 * a malformed wire frame, not a valid-but-rejected message —
-		 * surface 4.13 before decode. Mirrors zephlet_coap_decode_request,
-		 * which the generated handler does not call. */
-		if (body_len > {{ cmd.req_c_name|upper }}_SIZE) {
-			return zephlet_coap_send_error(res, req, addr, addr_len, -EMSGSIZE);
-		}
-		struct {{ cmd.req_c_name }} req_struct;
-		pb_istream_t in = pb_istream_from_buffer(body, body_len);
-		if (!pb_decode(&in, &{{ cmd.req_desc }}, &req_struct)) {
-			return zephlet_coap_send_error(res, req, addr, addr_len, -EINVAL);
-		}
-{% else %}
-		/* Empty-request method (req_max_size == 0): any inbound body is a
-		 * malformed frame. Reject with 4.13 before dispatch so the wire
-		 * contract matches the empty request descriptor. */
-		uint16_t body_len;
-		(void)coap_packet_get_payload(req, &body_len);
-		if (body_len > 0) {
-			return zephlet_coap_send_error(res, req, addr, addr_len, -EMSGSIZE);
-		}
+	struct {{ cmd.req_c_name }} req_struct;
+	pb_istream_t in = pb_istream_from_buffer(body, body_len);
+	if (!pb_decode(&in, &{{ cmd.req_desc }}, &req_struct)) {
+		return -EINVAL;
+	}
 {% endif %}
 {% if not cmd.resp_is_empty %}
-		struct {{ cmd.resp_c_name }} resp = {0};
-		uint8_t payload[{{ cmd.resp_c_name|upper }}_SIZE];
+	struct {{ cmd.resp_c_name }} resp = {0};
 {% endif %}
-		struct zephlet_call call = {
-			.method_id = {{ cmd.method_id }},
+	struct zephlet_call call = {
+		.method_id = {{ cmd.method_id }},
 {% if not cmd.req_is_empty %}
-			.req_desc = &{{ cmd.req_desc }},
-			.req = &req_struct,
+		.req_desc = &{{ cmd.req_desc }},
+		.req = &req_struct,
 {% endif %}
 {% if not cmd.resp_is_empty %}
-			.resp_desc = &{{ cmd.resp_desc }},
-			.resp = &resp,
+		.resp_desc = &{{ cmd.resp_desc }},
+		.resp = &resp,
 {% endif %}
-		};
-		struct zephlet_call *cp = &call;
-		int pub = zbus_chan_pub(z->channel.command, &cp,
-					K_MSEC(CONFIG_ZEPHLETS_COAP_CMD_TIMEOUT_MS));
-		if (pub != 0) {
-			return zephlet_coap_send_error(res, req, addr, addr_len, -EBUSY);
-		}
-		if (call.return_code != 0) {
-			return zephlet_coap_send_error(res, req, addr, addr_len,
-						       call.return_code);
-		}
+	};
+	struct zephlet_call *cp = &call;
+	int pub = zbus_chan_pub(z->channel.command, &cp, K_MSEC(CONFIG_ZEPHLETS_COAP_CMD_TIMEOUT_MS));
+
+	if (pub != 0) {
+		return -EBUSY;
+	}
 {% if cmd.resp_is_empty %}
-		return zephlet_coap_send_response(res, req, addr, addr_len, 0, NULL, 0);
+	return call.return_code;
 {% else %}
-		pb_ostream_t out = pb_ostream_from_buffer(payload, sizeof(payload));
-		if (!pb_encode(&out, &{{ cmd.resp_desc }}, &resp)) {
-			return zephlet_coap_send_error(res, req, addr, addr_len, -ENOMEM);
-		}
-		return zephlet_coap_send_response(res, req, addr, addr_len, 0, payload,
-						  out.bytes_written);
+	if (call.return_code != 0) {
+		return call.return_code;
+	}
+	pb_ostream_t out = pb_ostream_from_buffer(payload, {{ cmd.resp_c_name|upper }}_SIZE);
+
+	if (!pb_encode(&out, &{{ cmd.resp_desc }}, &resp)) {
+		return -ENOMEM;
+	}
+	*payload_len = out.bytes_written;
+	return 0;
+{% endif %}
+}
+
+{% endfor %}
+static __noinline int {{ type_snake }}_coap_run(
+	struct coap_resource *res, struct coap_packet *req, struct sockaddr *addr,
+	socklen_t addr_len, struct zephlet_coap_op *op, const struct zephlet *z,
+	uint16_t method_id, const uint8_t *body, uint16_t body_len)
+{
+	/* A service can consist entirely of empty requests. */
+	ARG_UNUSED(body);
+	ARG_UNUSED(body_len);
+{% for cmd in commands %}
+	if (method_id == {{ cmd.method_id }}) {
+{% if cmd.resp_is_empty %}
+		int rc = {{ type_snake }}_coap_invoke_{{ cmd.method_id }}(z{% if not cmd.req_is_empty %}, body, body_len{% endif %});
+
+		return zephlet_coap_post_finish(res, req, addr, addr_len, op, rc, NULL, 0);
+{% else %}
+		uint8_t payload[{{ cmd.resp_c_name|upper }}_SIZE];
+		size_t len = 0;
+		int rc = {{ type_snake }}_coap_invoke_{{ cmd.method_id }}(z{% if not cmd.req_is_empty %}, body, body_len{% endif %}, payload, &len);
+
+		return zephlet_coap_post_finish(res, req, addr, addr_len, op, rc,
+						rc == 0 ? payload : NULL, len);
 {% endif %}
 	}
 {% endfor %}
 
-	return zephlet_coap_send_error(res, req, addr, addr_len, -ENOSYS);
+	return zephlet_coap_post_finish(res, req, addr, addr_len, op, -ENOSYS, NULL, 0);
+}
+
+static int {{ type_snake }}_coap_rpc_post(struct coap_resource *res, struct coap_packet *req,
+					  struct sockaddr *addr, socklen_t addr_len)
+{
+	const struct zephlet *z = NULL;
+	const struct zephlet_coap_method *target = NULL;
+	struct zephlet_coap_op *op;
+	const uint8_t *body;
+	uint16_t body_len;
+	char method[CONFIG_ZEPHLETS_COAP_MAX_SEGMENT_LEN + 1];
+
+	int ret = zephlet_coap_post_replay(res, req, addr, addr_len);
+	if (ret != 0) {
+		return ret > 0 ? 0 : ret;
+	}
+
+	int err = {{ type_snake }}_resolve(req, &z, method, sizeof(method));
+	if (err == 0) {
+		ARRAY_FOR_EACH_PTR({{ type_snake }}_coap_methods, m) {
+			if (strcmp(method, m->path_segment) == 0) {
+				target = m;
+				break;
+			}
+		}
+		if (target == NULL) {
+			err = -ENOSYS;
+		}
+	}
+	ret = zephlet_coap_post_begin(res, req, addr, addr_len, z, target, err, &op, &body, &body_len);
+	if (ret != 0) {
+		return ret > 0 ? 0 : ret;
+	}
+
+	return {{ type_snake }}_coap_run(res, req, addr, addr_len, op, z, target->method_id,
+				       body, body_len);
 }
 
 static int {{ type_snake }}_coap_get(struct coap_resource *res, struct coap_packet *req,

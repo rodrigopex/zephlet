@@ -174,16 +174,44 @@ config ZEPHLETS_COAP_PORT
       the "coap" scheme. Images on one host, such as native_sim test
       scenarios run in parallel, each need a port of their own.
 
+config ZEPHLETS_COAP_BLOCK1
+    bool "Block-wise RPC uploads (RFC 7959 Block1)"
+    depends on ZEPHLETS_COAP && !ZEPHLETS_COAP_DTLS
+    select COAP_SERVER_TRUNCATE_MSGS
+    help
+      Assemble a bounded UDP POST body before decoding and dispatching its RPC.
+      Can be used with or without Block2.
+
+if ZEPHLETS_COAP_BLOCK1
+
+config ZEPHLETS_COAP_BLOCK1_SIZE
+    int "Preferred upload block size in bytes"
+    default 64
+    help
+      Standard UDP block size (16, 32, 64, 128, 256, 512 or 1024).
+      The client must make its first datagram fit. The server can advertise
+      a smaller block size for subsequent blocks.
+
+config ZEPHLETS_COAP_BLOCK1_MAX_SIZE
+    int "Largest assembled RPC request, in bytes"
+    default 512
+    range 16 65535
+    help
+      Each upload is also limited by the RPC's generated request size.
+
+endif # ZEPHLETS_COAP_BLOCK1
+
 config ZEPHLETS_COAP_BLOCK2
     bool "Block-wise responses (RFC 7959 Block2)"
     depends on ZEPHLETS_COAP
     select CRC
+    select COAP_SERVER_TRUNCATE_MSGS
     imply COAP_WELL_KNOWN_BLOCK_WISE
     help
       A response longer than ZEPHLETS_COAP_BLOCK2_SIZE goes out in blocks,
       or in the smaller blocks a client asks for.
-      - An rpc response (POST) is kept for the client; a later block comes
-        from that copy, and the rpc runs once per transfer.
+      - UDP rpc responses (POST) are kept through delivery. CoAPS rpc
+        responses remain single datagrams.
       - A discovery response (GET) is built again for each block.
       - /.well-known/core takes Zephyr's COAP_WELL_KNOWN_BLOCK_WISE.
       Observe notifications stay single datagrams.
@@ -197,30 +225,63 @@ config ZEPHLETS_COAP_BLOCK2_SIZE
       Largest block the frontend sends: 16, 32, 64, 128, 256, 512 or 1024.
       A client's Block2 option can ask for a smaller one.
 
-config ZEPHLETS_COAP_BLOCK2_ENTRIES
-    int "rpc responses kept for block-wise transfer"
-    default 2
-    range 1 16
-    help
-      Each entry holds one response of up to ZEPHLETS_COAP_BLOCK2_MAX_SIZE
-      bytes for one client. A new response takes an expired entry, else
-      the one that expires first.
-
 config ZEPHLETS_COAP_BLOCK2_MAX_SIZE
     int "Largest rpc response kept, in bytes"
     default 512
+    range 16 65535
     help
       An rpc response longer than this and longer than one block answers
       4.13.
 
-config ZEPHLETS_COAP_BLOCK2_LIFETIME_MS
-    int "Time a kept rpc response stays, in ms"
-    default 10000
-    help
-      Counted from block 0. A later block asked after it answers 4.08,
-      and the client starts the transfer again.
-
 endif # ZEPHLETS_COAP_BLOCK2
+
+# Retain the existing symbol names for applications' .conf files. These
+# settings describe the single UDP operation and guard pool for both directions.
+if ZEPHLETS_COAP_BLOCK1 || ZEPHLETS_COAP_BLOCK2
+
+config ZEPHLETS_COAP_BLOCK2_ENTRIES
+    int "Active UDP block-wise RPCs (Block1 and Block2)"
+    default 1
+    range 1 16
+    help
+      A combined upload and response occupies one entry. Live operations
+      are never evicted to admit a new request. Increase this to allow
+      concurrent transfers at the cost of more RAM. Competing requests
+      are not queued.
+
+config ZEPHLETS_COAP_BLOCK2_LIFETIME_MS
+    int "UDP block-wise operation idle limit in ms"
+    default 10000
+    range 1 247000
+    help
+      Only new contiguous upload bytes or newly submitted response bytes
+      refresh the idle deadline.
+
+config ZEPHLETS_COAP_BLOCK2_ABSOLUTE_MS
+    int "UDP block-wise operation absolute limit in ms"
+    default 247000
+    range 1 247000
+
+config ZEPHLETS_COAP_BLOCK2_PEERS
+    int "UDP peer rows for exact MID guards"
+    default 8
+    range 1 64
+
+config ZEPHLETS_COAP_BLOCK2_READ_GUARDS
+    int "General MID guards per peer"
+    default 64
+    range 1 4096
+    help
+      Shared by response reads and other exchanges whose reserved entries
+      are all used. Size for the worst-case upload and response walk from
+      an empty row; see the block-wise RPC section in the README.
+
+config ZEPHLETS_COAP_BLOCK2_START_GUARDS
+    int "Additional MID guards per peer reserved for non-reads"
+    default 8
+    range 2 4096
+
+endif # ZEPHLETS_COAP_BLOCK1 || ZEPHLETS_COAP_BLOCK2
 
 config COAP_WELL_KNOWN_BLOCK_WISE_SIZE
     default ZEPHLETS_COAP_BLOCK2_SIZE if ZEPHLETS_COAP_BLOCK2

@@ -386,8 +386,8 @@ int zephlet_init_one(const struct zephlet *z);
 		     "' with ZEPHLET_NEW");                                                        \
 	_ZEPHLET_DEFINE(_type, _name, _cfg, _data,                                                 \
 			_Generic((_deps),                                                          \
-			const struct _type##_dependencies *: (_deps),                              \
-			struct _type##_dependencies *: (_deps)),                                   \
+				const struct _type##_dependencies *: (_deps),                      \
+				struct _type##_dependencies *: (_deps)),                           \
 			_init, _prio)
 
 /**

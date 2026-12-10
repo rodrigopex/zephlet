@@ -15,6 +15,7 @@
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/net_mgmt.h>
 
+#include "zephlet_coap_block2.h"
 #include "zephlet_coap_observe.h"
 
 /*
@@ -134,6 +135,7 @@ COAP_SERVICE_DEFINE(zlet_coap_service, CONFIG_ZEPHLETS_COAP_ADDR, &zlet_coap_por
 static void zlet_coap_on_l4_event(uint64_t mgmt_event, struct net_if *iface, void *info,
 				  size_t info_length, void *user_data)
 {
+	bool stopped;
 	int ret;
 
 	ARG_UNUSED(iface);
@@ -156,8 +158,15 @@ static void zlet_coap_on_l4_event(uint64_t mgmt_event, struct net_if *iface, voi
 		break;
 	case NET_EVENT_L4_DISCONNECTED:
 		ret = coap_service_stop(&zlet_coap_service);
-		if (ret < 0 && ret != -EALREADY) {
+		stopped = ret == 0 || ret == -EALREADY;
+		if (!stopped) {
 			LOG_ERR("CoAP service stop failed on L4 disconnect: %d", ret);
+			/* Zephyr can mark the service stopped even if closing the
+			 * socket returns an error. Verify before clearing state. */
+			stopped = coap_service_is_running(&zlet_coap_service) == 0;
+		}
+		if (stopped) {
+			zephlet_coap_post_reset();
 		}
 		/*
 		 * A subscriber stranded by the disconnect has no way left to
